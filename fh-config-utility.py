@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 
-#Fiberhome configuration file unpacker
+#Fiberhome configuration file tool
 #
-#Tested with HG6145F1 ONT Firmware RP4423
-#By Adel/NumberOneDZ   |   https://github.com/numberonedz/
+#Tested with HG6145F1 ONT Firmware RP4423 and SR1041F repeater
+#By Adel/NumberOneDZ   |   
+#
+#Telegram/Github: @numberonedz
 #
 #Input file(s) are not checked if valid before encryption/decryption
 
@@ -18,7 +20,7 @@ import binascii
 from Crypto.Cipher import AES
 
 key: int = 0x2537
-stringkey = b"ABCDEFGHIJKLMNOP"
+aeskeys = [b'ABCDEFGHIJKLMNOP']
 
 def xor_transform(data: bytes, key: int) -> bytes:
     size = len(data)
@@ -31,13 +33,6 @@ def xor_transform(data: bytes, key: int) -> bytes:
         out[i] = b ^ (transform_val & 0xFF)
         
     return bytes(out)
-
-
-def decompress_if_needed(data: bytes) -> bytes:
-    if data.startswith(b"\x1F\x8B"):
-        return gzip.decompress(data)
-
-    return data
 
 
 def is_tar(data: bytes) -> bool:
@@ -63,88 +58,134 @@ def fh_config_decrypt(src_path: str, out_path: str):
     data = xor_transform(encrypted, key)
 
     # Decompress (if present)
-    data = decompress_if_needed(data)
-
-    # TAR extraction (if needed)
-    if is_tar(data):
-        extract_dir = out_path + "_extracted"
-        extract_tar(data, extract_dir)
-        print(f"\n[+] Archive extracted to: {os.path.abspath(extract_dir)}")
+    if data.startswith(b"\x1F\x8B"):
+        data=gzip.decompress(data)
+        mode = "TAR + GZ + XOR"
+    
+        if is_tar(data):
+            extract_dir = out_path + "_extracted"
+            extract_tar(data, extract_dir)
+            print(f"\n[+] Archive extracted to: {os.path.abspath(extract_dir)}")
+            print(f"\n[+] Mode: TAR/GZ + XOR")
     else:
         out_path = out_path + "_decrypted"
         with open(out_path, "wb") as f:
             f.write(data)
         print(f"\n[+] Output written to: {os.path.abspath(out_path)}")
+        print(f"\n[+] Mode: XOR only")
         
-        
-def fh_config_encrypt(src_path: str):
-    mandatory_file = "usrconfig_conf"
-    optional_file = "voice_digitmap_conf"
-    
-    files_to_add = []
-    
-    m_path = os.path.join(src_path, mandatory_file)
-    if os.path.exists(m_path):
-        files_to_add.append(m_path)
-    else:
-        print(f"Mandatory file '{mandatory_file}' not found in {src_path}")
+
+def fh_config_encrypt(
+    mandatory_file_path: str,
+    optional_file_path: str = None,
+    compression: str = "default"
+):
+    # Validate mandatory file
+    if not os.path.isfile(mandatory_file_path):
+        print(f"[ERROR] Mandatory file not found: {mandatory_file_path}")
         sys.exit(1)
 
-    o_path = os.path.join(src_path, optional_file)
-    if os.path.exists(o_path):
-        files_to_add.append(o_path)
+    mandatory_filename = os.path.basename(mandatory_file_path)
 
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-        for f_path in files_to_add:
-            tar.add(f_path, arcname=os.path.basename(f_path))
-    
-    compressed_data = buffer.getvalue()
+    # Validate optional file if provided
+    if optional_file_path is not None:
+        if not os.path.isfile(optional_file_path):
+            print(f"[ERROR] Optional file not found: {optional_file_path}")
+            sys.exit(1)
 
-    encrypted_data = xor_transform(compressed_data, key)
+        if os.path.basename(optional_file_path) != "voice_digitmap_conf":
+            print("[ERROR] Optional file must be voice_digitmap_conf")
+            sys.exit(1)
 
+    # Optional file always requires TAR + GZIP compression.
+    # Otherwise, compression depends on the compression parameter.
+    use_compression = (
+        optional_file_path is not None or compression.lower() != "raw"
+    )
+
+    if use_compression:
+        if mandatory_filename not in ("usrconfig_conf", "web_usrconfig_conf"):
+            print("[ERROR] When using compression, mandatory file must be usrconfig_conf or web_usrconfig_conf")
+            sys.exit(1)
+			
+        buffer = io.BytesIO()
+
+        with tarfile.open(fileobj=buffer, mode="w") as tar:
+            tar.add(
+                mandatory_file_path,
+                arcname=mandatory_filename
+            )
+
+            if optional_file_path is not None:
+                tar.add(
+                    optional_file_path,
+                    arcname="voice_digitmap_conf"
+                )
+
+        data = gzip.compress(buffer.getvalue())
+
+    else:
+        with open(mandatory_file_path, "rb") as f:
+            data = f.read()
+
+    encrypted_data = xor_transform(data, key)
     random_id = random.randint(10000, 99999)
-    filename = f"usrconfig_fh-{random_id}"
+    filename = f"{mandatory_filename}-{random_id}"
+
     script_dir = os.path.dirname(os.path.abspath(__file__))
     out_path = os.path.join(script_dir, filename)
-    
+
     with open(out_path, "wb") as f:
         f.write(encrypted_data)
-        
-    print(f"[+] Encryption complete. Output saved to: {os.path.abspath(out_path)}")        
+
+    print("[+] Encryption complete.")
+    print(f"[+] Mandatory file: {mandatory_filename}")
+    print(f"[+] Optional file: {optional_file_path or 'None'}")
+    print(f"[+] Mode: {'TAR + GZIP + XOR' if use_compression else 'XOR only'}")
+    print(f"[+] Output: {out_path}")
         
 
-def fh_encrypt_string(plaintext: str) -> str:
-    cipher = AES.new(stringkey, AES.MODE_ECB)
+def fh_encrypt_string(plaintext: str) -> list[tuple[str, bytes]]:
     block_size = AES.block_size
-
     data = plaintext.encode("utf-8")
-    
+
     padding = block_size - (len(data) % block_size)
     if padding != block_size:
         data += b"\x00" * padding
 
-    ciphertext = cipher.encrypt(data)
-    
-    return binascii.hexlify(ciphertext).decode().upper()
+    results = []
+
+    for key in aeskeys:
+        cipher = AES.new(key, AES.MODE_ECB)
+        ciphertext = cipher.encrypt(data)
+
+        encoded = binascii.hexlify(ciphertext).decode().upper()
+
+        results.append((encoded, key))
+
+    return results
 
 
-def fh_decrypt_string(cipher_hex: str) -> str:
-    cipher = AES.new(stringkey, AES.MODE_ECB)
-
+def fh_decrypt_string(cipher_hex: str) -> tuple[str, str]:
     try:
         ciphertext = bytes.fromhex(cipher_hex)
     except ValueError as e:
         print(f"Invalid input: {e}")
         sys.exit(1)
-        
-    try:        
-        plaintext = cipher.decrypt(ciphertext)
-    except ValueError as e:
-        print(f"Decrypting error: {e}")
-        sys.exit(1)
-        
-    return plaintext.rstrip(b"\x00").decode("UTF-8")
+
+    for key in aeskeys:
+        cipher = AES.new(key, AES.MODE_ECB)
+
+        try:
+            plaintext = cipher.decrypt(ciphertext)
+            decoded = plaintext.rstrip(b"\x00").decode("UTF-8")
+            return decoded, key.decode("UTF-8")
+            
+        except (ValueError, UnicodeDecodeError):
+            continue
+
+    print("UTF-8 decode failed with all AES ECB keys.")
+    sys.exit(1)
     
 def handle_d(file_path):
     if not os.path.isfile(file_path):
@@ -152,25 +193,25 @@ def handle_d(file_path):
         sys.exit(1)
 
     fh_config_decrypt(os.path.abspath(file_path), os.path.basename(file_path))
-	
 
-def handle_e(folder_path):
-    if not os.path.isdir(folder_path):
-        print(f"[ERROR] Folder not found: {folder_path}")
-        sys.exit(1)
 
-    fh_config_encrypt(folder_path)
-    
+def handle_e(mandatory_file, optional_file=None, compression="default"):
+    fh_config_encrypt(
+        mandatory_file_path=mandatory_file,
+        optional_file_path=optional_file,
+        compression=compression
+    )
+        
     
 def main():
     print("Fiberhome Config Utility by Adel/NumberOneDZ\n")
     
     parser = argparse.ArgumentParser()
-
+    
     group = parser.add_mutually_exclusive_group()
 
     group.add_argument("-d", metavar="FILE", help="Config file to decrypt")
-    group.add_argument("-e", metavar="FOLDER", help="Config file encryption - Enter path that contains usrconfig_conf (mandatory) and voice_digitmap_conf (optional)")
+    group.add_argument("-e", nargs="+", metavar="FILE", help="Encrypt configuration: -e MANDATORY_FILE [VOICE_FILE] [raw]")
     group.add_argument("-ds", metavar="STRING", help="String decryption")
     group.add_argument("-es", metavar="STRING", help="String encryption")
 
@@ -185,14 +226,32 @@ def main():
     if args.d:
         handle_d(args.d)
     elif args.e:
-        handle_e(args.e)
+        mandatory_file = args.e[0]
+        optional_file = None
+        compression = "default"
+
+        remaining_args = args.e[1:]
+
+        for arg in remaining_args:
+            if arg.lower() == "raw":
+                compression = "raw"
+            elif optional_file is None:
+                optional_file = arg
+            else:
+                parser.error("Too many encryption arguments")
+
+        handle_e(mandatory_file, optional_file, compression)
     elif args.ds:
-        encrypted=fh_decrypt_string(args.ds)
+        encrypted,used_key =fh_decrypt_string(args.ds)
         print(f"Decrypted value: {encrypted}")
+        #print(f"Used key: {used_key}")
     elif args.es:
         encrypted = fh_encrypt_string(args.es)
-        print(f"Encrypted value: {encrypted}")
 
+        for encoded_string, used_key in encrypted:
+           print("Encrypted:", encoded_string)
+           #print("Used key:", used_key.decode('UTF-8'))
+           print("-" * 20)
 
 if __name__ == "__main__":
     main()
